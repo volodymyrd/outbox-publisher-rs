@@ -5,3 +5,6 @@
 /target
 # proptest saved-counterexample cache — local dev artefact only
 proptest-regressions/
+
+# /review agentic loop scratch cache
+.claude/.review-cache/
