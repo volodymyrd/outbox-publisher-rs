@@ -85,7 +85,10 @@ Never spawn a second orchestrator while the first may still be alive, because bo
 fix pass. The fallback check above catches a real stall.
 
 **The orchestrator stops without a result line** (task notification `killed` or `failed`). Never guess
-the cause or attribute it to the user — say only what the notification states. Then:
+the cause or attribute it to the user — say only what the notification states. A `killed` notification
+whose summary reads "stopped by user" is **not** evidence the user meant to stop the review: one Esc
+anywhere in the session (e.g. dismissing a `/usage` or `/config` dialog) interrupts every running agent,
+background ones included. Treat it like any other stop and follow the steps below. Then:
 
 1. Run `R status` and tell the user one line (pass, jobs done, fix pass).
 2. **First stop in this `/review` invocation** → auto-resume once, no question: `R init --continue`,
