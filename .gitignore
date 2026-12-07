@@ -8,3 +8,6 @@ proptest-regressions/
 
 # /review agentic loop scratch cache
 .claude/.review-cache/
+
+# /review reports — local only
+code-review/
