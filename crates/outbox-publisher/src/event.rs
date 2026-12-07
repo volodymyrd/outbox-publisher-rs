@@ -1,5 +1,7 @@
 use uuid::Uuid;
 
+use crate::{callback::CallbackSpec, error::CallbackError};
+
 /// Opaque identifier for a published outbox event.
 ///
 /// Returned by [`crate::publisher::Publisher::append`] and useful for logging
@@ -41,14 +43,17 @@ impl std::fmt::Display for EventId {
 /// **Note:** at least one callback is required. Publishers (including
 /// `SqlxPublisher`) return [`crate::error::PublishError::MissingCallbacks`]
 /// up front if `callbacks` is empty — the call never reaches the database.
-/// Always call [`EventContext::with_callbacks`] before passing the context
-/// to a publisher.
+/// Add callbacks with [`EventContext::with_callback`] (validated via
+/// [`CallbackSpec`]) before passing the context to a publisher;
+/// [`EventContext::with_callbacks`] is the unvalidated raw-JSON escape hatch
+/// and **replaces** every callback added so far, so call it before any
+/// `with_callback`.
 ///
 /// # Example
 ///
 /// ```
-/// use outbox_publisher::EventContext;
-/// use serde_json::{Map, json};
+/// use outbox_publisher::{CallbackSpec, EventContext};
+/// use serde_json::Map;
 /// use uuid::Uuid;
 ///
 /// let mut metadata = Map::new();
@@ -58,12 +63,13 @@ impl std::fmt::Display for EventId {
 ///     .for_actor(Uuid::new_v4())
 ///     .with_correlation(Uuid::new_v4())
 ///     .with_metadata(metadata)
-///     .with_callbacks(vec![json!({"name": "welcome_email", "url": "https://example.com/hook"})]);
+///     .with_callback(CallbackSpec::http("https://example.com/hook").name("welcome_email"))?;
 /// assert!(ctx.actor_id().is_some());
 /// assert!(ctx.correlation_id().is_some());
 /// assert!(ctx.causation_id().is_none());
 /// assert_eq!(ctx.metadata().get("source").and_then(|v| v.as_str()), Some("signup-form"));
 /// assert_eq!(ctx.callbacks().len(), 1);
+/// # Ok::<(), outbox_publisher::CallbackError>(())
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct EventContext {
@@ -147,6 +153,36 @@ impl EventContext {
     pub fn with_callbacks(mut self, callbacks: Vec<serde_json::Value>) -> Self {
         self.callbacks = callbacks;
         self
+    }
+
+    /// Append a validated [`CallbackSpec`] to the delivery targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CallbackError`] from [`CallbackSpec::build`] if the spec is invalid,
+    /// or [`CallbackError::DuplicateName`] if a callback with the same name was already added.
+    ///
+    /// ```
+    /// use outbox_publisher::{CallbackSpec, EventContext};
+    ///
+    /// let ctx = EventContext::default().with_callback(
+    ///     CallbackSpec::http("https://app.example.com/hook").name("notify").signing_key("notify-v1"),
+    /// )?;
+    /// assert_eq!(ctx.callbacks().len(), 1);
+    /// # Ok::<(), outbox_publisher::CallbackError>(())
+    /// ```
+    pub fn with_callback(mut self, spec: CallbackSpec) -> Result<Self, CallbackError> {
+        let callback = spec.build()?;
+        fn name_of(v: &serde_json::Value) -> Option<&str> {
+            v.get("name").and_then(serde_json::Value::as_str)
+        }
+        if let Some(name) = name_of(&callback) {
+            if self.callbacks.iter().any(|c| name_of(c) == Some(name)) {
+                return Err(CallbackError::DuplicateName(name.to_owned()));
+            }
+        }
+        self.callbacks.push(callback);
+        Ok(self)
     }
 }
 
@@ -239,5 +275,70 @@ mod tests {
         assert_eq!(ctx.causation_id(), Some(cause));
         assert_eq!(ctx.metadata(), &map);
         assert_eq!(ctx.callbacks(), &[cb]);
+    }
+
+    #[test]
+    fn with_callback_missing_name_propagates_callback_error() {
+        let err = EventContext::default()
+            .with_callback(CallbackSpec::http("https://example.com/hook"))
+            .expect_err("spec without a name must be rejected");
+        assert!(matches!(err, CallbackError::MissingName), "got {err:?}");
+    }
+
+    #[test]
+    fn with_callback_invalid_field_propagates_callback_error() {
+        let err = EventContext::default()
+            .with_callback(
+                CallbackSpec::http("https://example.com/hook")
+                    .name("notify")
+                    .max_attempts(0),
+            )
+            .expect_err("max_attempts = 0 must be rejected");
+        assert!(
+            matches!(err, CallbackError::MaxAttemptsOutOfRange(0)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn with_callback_rejects_duplicate_names() {
+        let ctx = EventContext::default()
+            .with_callback(CallbackSpec::http("https://example.com/a").name("notify"))
+            .expect("valid spec");
+        let err = ctx
+            .with_callback(CallbackSpec::http("https://example.com/b").name("notify"))
+            .unwrap_err();
+        assert!(
+            matches!(err, CallbackError::DuplicateName(ref n) if n == "notify"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn with_callback_appends_after_existing_callbacks_in_order() {
+        let raw = json!({"name": "audit", "url": "https://example.com/audit"});
+        let ctx = EventContext::default()
+            .with_callbacks(vec![raw.clone()])
+            .with_callback(
+                CallbackSpec::http("https://example.com/hook")
+                    .name("notify")
+                    .signing_key("notify-v1"),
+            )
+            .expect("valid spec")
+            .with_callback(CallbackSpec::http("https://example.com/email").name("welcome_email"))
+            .expect("valid spec");
+
+        assert_eq!(
+            ctx.callbacks(),
+            &[
+                raw,
+                json!({
+                    "name": "notify",
+                    "url": "https://example.com/hook",
+                    "signing_key_id": "notify-v1",
+                }),
+                json!({"name": "welcome_email", "url": "https://example.com/email"}),
+            ]
+        );
     }
 }

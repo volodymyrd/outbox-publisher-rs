@@ -7,6 +7,15 @@
 //!   cargo run --example axum-handler -p outbox-publisher-examples
 //! ```
 //!
+//! Every callback is signed with `SIGNING_KEY_ID`, so the dispatcher always needs a
+//! `[signing_keys] "welcome-v1" = { secret_env = "WELCOME_HMAC_SECRET" }` entry.
+//! The dispatcher base64-decodes that variable (at least 32 bytes) while the receiver
+//! uses `WEBHOOK_HMAC_SECRET` as raw bytes, so derive it with
+//! `WELCOME_HMAC_SECRET=$(printf %s "$WEBHOOK_HMAC_SECRET" | base64)`.
+//! To deliver to the default `http://localhost:4000/hooks/welcome-email` (served by the
+//! `webhook-receiver` example) it also needs `allow_insecure_urls = true` and
+//! `allow_private_ip_targets = true`; otherwise set `WEBHOOK_URL` to a public HTTPS endpoint.
+//!
 //! Then POST a registration request:
 //!
 //! ```text
@@ -17,13 +26,15 @@
 
 use anyhow::{Context, Result};
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
-use outbox_publisher::{DomainEvent, EventContext};
+use outbox_publisher::{CallbackSpec, DomainEvent, EventContext};
 use outbox_publisher_sqlx::SqlxPublisher;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sqlx::PgPool;
-use std::sync::Arc;
 use uuid::Uuid;
+
+/// Must name a key in the dispatcher's `[signing_keys]`; with the default
+/// `allow_unsigned_callbacks = false` an unsigned callback is never delivered.
+const SIGNING_KEY_ID: &str = "welcome-v1";
 
 // ── Event definition ──────────────────────────────────────────────────────────
 
@@ -41,7 +52,7 @@ struct UserRegistered {
 struct AppState {
     pool: PgPool,
     publisher: SqlxPublisher,
-    webhook_url: Arc<str>,
+    welcome_callback: serde_json::Value,
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -79,10 +90,7 @@ async fn register(
 
     let ctx = EventContext::default()
         .for_actor(user_id)
-        .with_callbacks(vec![json!({
-            "name": "welcome_email",
-            "url": state.webhook_url,
-        })]);
+        .with_callbacks(vec![state.welcome_callback.clone()]);
 
     state
         .publisher
@@ -122,10 +130,16 @@ async fn main() -> Result<()> {
         .await
         .context("failed to connect to Postgres")?;
 
+    let welcome_callback = CallbackSpec::http(webhook_url)
+        .name("welcome_email")
+        .signing_key(SIGNING_KEY_ID)
+        .build()
+        .context("WEBHOOK_URL does not form a valid dispatcher callback")?;
+
     let state = AppState {
         pool,
         publisher: SqlxPublisher::new(),
-        webhook_url: Arc::from(webhook_url.as_str()),
+        welcome_callback,
     };
 
     let app = Router::new()

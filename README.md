@@ -9,8 +9,8 @@ and verify HMAC-signed webhooks delivered by
 Add to `Cargo.toml`:
 
 ```toml
-outbox-publisher = { version = "0.1", features = ["derive", "axum"] }
-outbox-publisher-sqlx = { version = "0.1" }
+outbox-publisher = { version = "0.2", features = ["derive", "axum"] }
+outbox-publisher-sqlx = { version = "0.2" }
 ```
 
 ### 1 — Define a typed event
@@ -32,9 +32,8 @@ pub struct UserRegistered {
 ### 2 — Publish inside your transaction
 
 ```rust
-use outbox_publisher::{EventContext, Publisher as _};
+use outbox_publisher::{CallbackSpec, EventContext, Publisher as _};
 use outbox_publisher_sqlx::SqlxPublisher;
-use serde_json::json;
 
 let publisher = SqlxPublisher::new();
 let mut tx = pool.begin().await?;
@@ -42,13 +41,45 @@ let mut tx = pool.begin().await?;
 let event = UserRegistered { user_id: Uuid::new_v4(), email: "alice@example.com".into() };
 let ctx = EventContext::default()
     .for_actor(event.user_id)
-    .with_callbacks(vec![json!({
-        "name": "welcome_email",
-        "url": "https://your-app.example.com/hooks/welcome-email",
-    })]);
+    .with_callback(
+        CallbackSpec::http("https://your-app.example.com/hooks/welcome-email")
+            .name("welcome_email")
+            .signing_key("welcome-v1"),
+    )?;
 
 publisher.append(&mut tx, &event, &ctx).await?;
 tx.commit().await?;   // event and business writes commit together
+```
+
+#### Typed callbacks
+
+`CallbackSpec` builds the callback JSON and checks it against the dispatcher's rules
+(name pattern, http/https URL, attempt/backoff/timeout bounds, reserved headers, unique
+names per event), so you never hand-write it:
+
+```rust
+use outbox_publisher::{CallbackSpec, EventContext};
+
+let ctx = EventContext::default().with_callback(
+    CallbackSpec::http("https://your-app.example.com/hooks/notify")
+        .name("notify")
+        .signing_key("notify-v1")
+        .max_attempts(6)
+        .backoff_seconds(vec![30, 120, 600, 3600, 21600, 86400]),
+)?; // CallbackError on an invalid spec
+```
+
+#### Idempotent periodic events
+
+`append_with_id_if_absent` takes a deterministic id and silently skips an existing one
+(`ON CONFLICT (event_id) DO NOTHING`). It returns `true` when a row was inserted. Under
+READ COMMITTED (the Postgres default) a duplicate never aborts your transaction; under
+REPEATABLE READ / SERIALIZABLE a duplicate committed concurrently surfaces as a
+serialization failure (`PublishError::Database`, SQLSTATE 40001): roll back and retry.
+
+```rust
+let id = EventId::from(Uuid::new_v5(&NAMESPACE, b"daily-digest:2026-12-06"));
+let inserted = publisher.append_with_id_if_absent(&mut tx, id, &event, &ctx).await?;
 ```
 
 ### 3 — Receive the webhook (Axum)

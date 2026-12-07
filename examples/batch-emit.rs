@@ -7,14 +7,24 @@
 //! DATABASE_URL=postgres://outbox:outbox@localhost:5434/outbox_dispatcher \
 //!   cargo run --example batch-emit -p outbox-publisher-examples
 //! ```
+//!
+//! For the dispatcher to accept the default `http://localhost:4000/hooks/order-placed`
+//! callback, its config needs `allow_insecure_urls = true`,
+//! `allow_private_ip_targets = true` and a `[signing_keys] "welcome-v1"` entry.
+//! No bundled example serves `/hooks/order-placed` (the `webhook-receiver` example
+//! only routes `/hooks/welcome-email`), so run your own receiver there or set
+//! `WEBHOOK_URL` to a public HTTPS endpoint.
 
 use anyhow::{Context, Result};
-use outbox_publisher::{DomainEvent, EventContext, Publisher as _};
+use outbox_publisher::{CallbackSpec, DomainEvent, EventContext, Publisher as _};
 use outbox_publisher_sqlx::SqlxPublisher;
 use serde::Serialize;
-use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// Must name a key in the dispatcher's `[signing_keys]`; with the default
+/// `allow_unsigned_callbacks = false` an unsigned callback is never delivered.
+const SIGNING_KEY_ID: &str = "welcome-v1";
 
 // ── Event definitions ─────────────────────────────────────────────────────────
 
@@ -61,13 +71,15 @@ async fn main() -> Result<()> {
             };
             let ctx = EventContext::default()
                 .for_actor(customer_id)
-                .with_callbacks(vec![json!({
-                    "name": "order_confirmation",
-                    "url": webhook_url,
-                })]);
-            (event, ctx)
+                .with_callback(
+                    CallbackSpec::http(webhook_url.as_str())
+                        .name("order_confirmation")
+                        .signing_key(SIGNING_KEY_ID),
+                )
+                .context("invalid callback spec")?;
+            Ok((event, ctx))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let mut tx = pool.begin().await.context("failed to begin transaction")?;
 

@@ -19,7 +19,8 @@ outbox-publisher-rs/
 │   │   │   ├── domain_event.rs      # DomainEvent trait
 │   │   │   ├── event.rs             # EventContext, EventId
 │   │   │   ├── publisher.rs         # Publisher trait with Tx<'a> GAT
-│   │   │   ├── error.rs             # PublishError, VerifyError
+│   │   │   ├── callback.rs          # CallbackSpec builder
+│   │   │   ├── error.rs             # PublishError, CallbackError, VerifyError
 │   │   │   └── webhook/
 │   │   │       ├── mod.rs           # WebhookVerifier, WebhookEnvelope
 │   │   │       └── signing.rs       # ported from outbox-dispatcher/.../signing.rs
@@ -32,7 +33,8 @@ outbox-publisher-rs/
 │       └── Cargo.toml
 ├── tests/
 │   └── fixtures/
-│       └── 0001_initial_schema.sql  # read-only copy of outbox-dispatcher/migrations/0001_*
+│       ├── 0001_initial_schema.sql  # read-only copy of outbox-dispatcher/migrations/0001_*
+│       └── 0002_events_created_at_index.sql  # read-only copy of .../0002_* (no-transaction)
 ├── examples/
 │   ├── axum-handler.rs
 │   ├── webhook-receiver.rs
@@ -73,21 +75,25 @@ If a sqlx query macro was added or changed:
 | File                                              | Purpose                                                                    |
 |---------------------------------------------------|----------------------------------------------------------------------------|
 | `crates/outbox-publisher/src/domain_event.rs`     | `DomainEvent` trait                                                        |
-| `crates/outbox-publisher/src/event.rs`            | `EventContext`, `EventId`                                                  |
+| `crates/outbox-publisher/src/event.rs`            | `EventContext` (incl. `with_callback`), `EventId`                          |
+| `crates/outbox-publisher/src/callback.rs`         | `CallbackSpec` typed callback builder, validated against dispatcher rules  |
 | `crates/outbox-publisher/src/publisher.rs`        | `Publisher` trait with associated `Tx<'a>` GAT                             |
-| `crates/outbox-publisher/src/error.rs`            | `PublishError`, `VerifyError`                                              |
+| `crates/outbox-publisher/src/error.rs`            | `PublishError`, `CallbackError`, `VerifyError`                             |
 | `crates/outbox-publisher/src/webhook/mod.rs`      | `WebhookVerifier`, `WebhookEnvelope<E>`, optional axum extractor           |
 | `crates/outbox-publisher/src/webhook/signing.rs`  | HMAC-SHA256 ported from outbox-dispatcher (constant-time `verify`)         |
 | `crates/outbox-publisher-derive/src/lib.rs`       | `#[derive(DomainEvent)]` proc-macro                                        |
-| `crates/outbox-publisher-sqlx/src/lib.rs`         | `SqlxPublisher`; `append`, `append_with_id`, `append_batch`                |
+| `crates/outbox-publisher-sqlx/src/lib.rs`         | `SqlxPublisher`; `append`, `append_with_id`, `append_with_id_if_absent`, `append_batch` |
+| `crates/outbox-publisher-sqlx/tests/dispatcher_interop_test.rs` | `#[ignore]`d end-to-end test against `ghcr.io/volodymyrd/outbox-dispatcher:1.1.0` |
 | `tests/fixtures/0001_initial_schema.sql`          | Read-only fixture; testcontainers integration tests apply it to a fresh DB |
+| `tests/fixtures/0002_events_created_at_index.sql` | Read-only fixture; `CREATE INDEX CONCURRENTLY`, applied after 0001, outside a transaction |
 
 ## Schema contract (read-only)
 
 The publisher writes to `outbox_events` but **never** owns the schema. The dispatcher's migration is the single source of truth.
 
 - `tests/fixtures/0001_initial_schema.sql` is a byte-for-byte copy of `outbox-dispatcher/migrations/0001_initial_schema.sql`. Do not edit it locally.
-- Re-copy whenever the dispatcher bumps the schema. The cross-language interop test is what catches drift in CI once the dispatcher's `v1.0.0` image is published.
+- `tests/fixtures/0002_events_created_at_index.sql` is a byte-for-byte copy of the dispatcher's `0002_*` migration. It starts with `-- no-transaction` and uses `CREATE INDEX CONCURRENTLY`, so apply it as its own statement (`sqlx::raw_sql(..).execute(&pool)` / `psql -f`), never inside `pool.begin()` or together with other statements in one transaction. Apply fixtures in numeric order.
+- Re-copy whenever the dispatcher bumps the schema, and bump `DISPATCHER_TAG` in `dispatcher_interop_test.rs` (plus the CI `test-interop` job name and this file) to the matching image. The interop test (CI job `test-interop`, currently `1.1.0`) is what catches drift.
 - Production deployments rely on the dispatcher having migrated the database before the publisher writes its first row.
 
 ## sqlx offline mode
@@ -114,8 +120,10 @@ cargo test --test '*'
 - **HMAC body bytes**: feed the raw payload to HMAC via `mac.update(body)`. Never `String::from_utf8_lossy(body)` (mutates non-UTF-8 with U+FFFD) or `format!("{ts}.{body}")` (allocates the full payload). Stream `format!("{ts}.")` then `body`.
 - **Constant-time verify**: use `Mac::verify_slice` or `subtle::ConstantTimeEq` on decoded digests — never `==` on hex strings. The dispatcher's `verify_rejects_single_byte_flip` test is mirrored on this side via proptest.
 - **`Publisher` trait is generic over `Tx<'a>`** (associated GAT). Applications using a different database driver implement the trait themselves; the umbrella crate ships only the SQLx impl.
+- **`append_with_id_if_absent`** uses `ON CONFLICT (event_id) DO NOTHING` and returns `Ok(bool)` (inserted or not). A duplicate is not an error: under READ COMMITTED (the Postgres default) it never aborts the caller's transaction; under REPEATABLE READ / SERIALIZABLE a duplicate committed concurrently surfaces as a serialization failure (`PublishError::Database`, SQLSTATE 40001) — roll back and retry. Use it for deterministic ids of periodic jobs.
+- **`CallbackSpec`** builds the callback JSON and validates it against the dispatcher's structural rules (`crates/core/src/callbacks.rs`); never hand-write callback JSON. Config-dependent rules (HTTPS-only, private hosts, required signing key) are left to the dispatcher.
 - **Caller-provided `event_id`** is a first-class API. `append_with_id` lets applications use deterministic UUIDs (e.g. v5) for cross-system idempotency. The default `append` generates UUID v4 internally. (Resolves TDD §10 Q2.)
-- **No `unwrap()` / `expect()` in library code.** Library crates surface every error through `PublishError` / `VerifyError`. Examples and tests may use `expect()` freely.
+- **No `unwrap()` / `expect()` in library code.** Library crates surface every error through `PublishError` / `CallbackError` / `VerifyError`. Examples and tests may use `expect()` freely.
 - **Secrets never `Debug`-printed.** `WebhookVerifier` (and any future key-holding types) either custom-impl `Debug` to mask the secret bytes or do not derive `Debug` at all.
 - **Cross-language consistency is load-bearing.** `WebhookEnvelope` field names, JSON serialisation, and the HMAC signing format must stay byte-identical to TDD 04 §6.1 and the Java library — they share dispatchers.
 
@@ -155,6 +163,6 @@ cargo test --test '*'
 
 - Unit tests use hand-rolled mocks for the `Publisher` trait — `mockall`'s `#[automock]` does not support GAT-bearing traits (`type Tx<'a>`). See `tests/publisher_mock_test.rs` for the reference pattern.
 - Integration tests use `testcontainers` Postgres with the read-only schema fixture.
-- Cross-language interop tests pull `ghcr.io/volodymyrd/outbox-dispatcher:1.0.0` and exercise publisher → dispatcher → receiver end-to-end.
+- The interop test (`dispatcher_interop_test.rs`) pulls `ghcr.io/volodymyrd/outbox-dispatcher:1.1.0` and exercises publisher → dispatcher → receiver end-to-end. It is `#[ignore]`d (slow); run with `cargo test -p outbox-publisher-sqlx --test dispatcher_interop_test -- --ignored` (CI job `test-interop`). The dispatcher runs in `schema_mode = "external"` against the fixtures; the receiver is on the host, reached via `host.docker.internal`.
 - Target >90% coverage per module.
 - Test both happy path AND all error branches.

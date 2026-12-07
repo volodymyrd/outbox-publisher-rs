@@ -7,8 +7,8 @@
 //! Add the dependency:
 //!
 //! ```toml
-//! outbox-publisher = { version = "0.1", features = ["derive", "axum"] }
-//! outbox-publisher-sqlx = { version = "0.1" }
+//! outbox-publisher = { version = "0.2", features = ["derive", "axum"] }
+//! outbox-publisher-sqlx = { version = "0.2" }
 //! ```
 //!
 //! Define an event, publish it, and receive the webhook:
@@ -44,9 +44,11 @@
 
 #![deny(missing_docs)]
 
+/// [`CallbackSpec`], a typed builder for dispatcher callbacks.
+pub mod callback;
 /// The [`DomainEvent`] trait.
 pub mod domain_event;
-/// Error types: [`PublishError`] and [`VerifyError`].
+/// Error types: [`PublishError`], [`VerifyError`] and [`CallbackError`].
 pub mod error;
 /// [`EventContext`] and [`EventId`].
 pub mod event;
@@ -55,8 +57,9 @@ pub mod publisher;
 /// Webhook verification helpers: [`WebhookVerifier`] and [`WebhookEnvelope`].
 pub mod webhook;
 
+pub use callback::CallbackSpec;
 pub use domain_event::DomainEvent;
-pub use error::{PublishError, VerifyError};
+pub use error::{CallbackError, PublishError, VerifyError};
 pub use event::{EventContext, EventId};
 pub use publisher::Publisher;
 pub use webhook::{WebhookEnvelope, WebhookVerifier};

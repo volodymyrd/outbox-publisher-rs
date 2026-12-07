@@ -4,7 +4,7 @@
 //! umbrella crate rather than depending on this crate directly:
 //!
 //! ```toml
-//! outbox-publisher = { version = "0.1", features = ["derive"] }
+//! outbox-publisher = { version = "0.2", features = ["derive"] }
 //! ```
 #![deny(missing_docs)]
 extern crate proc_macro;
@@ -38,7 +38,7 @@ use syn::{parse_macro_input, Data, DeriveInput, Fields, Lit, Type, TypePath};
 /// Use the re-export from the umbrella crate (not this crate directly):
 ///
 /// ```toml
-/// outbox-publisher = { version = "0.1", features = ["derive"] }
+/// outbox-publisher = { version = "0.2", features = ["derive"] }
 /// ```
 ///
 /// ```rust,ignore

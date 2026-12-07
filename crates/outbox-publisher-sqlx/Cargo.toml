@@ -26,6 +26,8 @@ sqlx.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+outbox-publisher = { workspace = true, features = ["axum"] }
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
