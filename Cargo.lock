@@ -1366,7 +1366,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "outbox-publisher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1382,12 +1382,13 @@ dependencies = [
  "tower",
  "tracing",
  "trybuild",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "outbox-publisher-derive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1396,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "outbox-publisher-examples"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1413,8 +1414,9 @@ dependencies = [
 
 [[package]]
 name = "outbox-publisher-sqlx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "axum",
  "outbox-publisher",
  "serde",
  "serde_json",

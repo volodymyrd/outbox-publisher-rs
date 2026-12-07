@@ -4,12 +4,17 @@
 //! Run against a local dispatcher:
 //!
 //! ```text
-//! WEBHOOK_HMAC_SECRET=my-secret \
-//!   cargo run --example webhook-receiver -p outbox-publisher-examples
+//! export WEBHOOK_HMAC_SECRET=$(openssl rand -hex 16)          # 32 ASCII bytes
+//! cargo run --example webhook-receiver -p outbox-publisher-examples
 //! ```
 //!
 //! The dispatcher should be configured to POST `user.registered@v1` events
-//! to `http://localhost:4000/hooks/welcome-email`.
+//! to `http://localhost:4000/hooks/welcome-email` (which needs
+//! `allow_insecure_urls = true` and `allow_private_ip_targets = true`), signing with a
+//! `[signing_keys] "welcome-v1" = { secret_env = "WELCOME_HMAC_SECRET" }` entry.
+//! The dispatcher base64-decodes that variable (at least 32 bytes) while this
+//! receiver uses `WEBHOOK_HMAC_SECRET` as raw bytes, so set
+//! `WELCOME_HMAC_SECRET=$(printf %s "$WEBHOOK_HMAC_SECRET" | base64)`.
 
 use anyhow::{Context, Result};
 use axum::{extract::FromRef, http::StatusCode, routing::post, Router};

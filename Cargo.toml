@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Volodymyr Dotsenko"]
 license = "MIT OR Apache-2.0"
@@ -22,9 +22,9 @@ hex = "0.4"
 hmac = "0.13"
 
 # Internal crates
-outbox-publisher = { path = "crates/outbox-publisher", version = "0.1.0" }
-outbox-publisher-derive = { path = "crates/outbox-publisher-derive", version = "0.1.0" }
-outbox-publisher-sqlx = { path = "crates/outbox-publisher-sqlx", version = "0.1.0" }
+outbox-publisher = { path = "crates/outbox-publisher", version = "0.2.0" }
+outbox-publisher-derive = { path = "crates/outbox-publisher-derive", version = "0.2.0" }
+outbox-publisher-sqlx = { path = "crates/outbox-publisher-sqlx", version = "0.2.0" }
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
@@ -40,4 +40,5 @@ tokio = { version = "1.20", features = ["rt-multi-thread", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }

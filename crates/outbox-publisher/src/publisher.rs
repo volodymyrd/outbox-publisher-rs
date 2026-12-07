@@ -58,6 +58,32 @@ pub trait Publisher: Send + Sync {
         E: DomainEvent + Serialize + Send + Sync,
         'a: 'b;
 
+    /// Append a single event with a caller-supplied `event_id`, doing nothing if that id
+    /// already exists.
+    ///
+    /// Returns `Ok(true)` when a row was inserted and `Ok(false)` when the id was already
+    /// present. A duplicate is **not** an error: under READ COMMITTED (the Postgres
+    /// default) it never aborts the caller's transaction (a unique violation would).
+    /// Under REPEATABLE READ / SERIALIZABLE, a duplicate committed concurrently after the
+    /// transaction's snapshot surfaces as a serialization failure
+    /// ([`PublishError::Database`], SQLSTATE 40001): roll back and retry. Intended for
+    /// deterministic ids of periodic jobs (e.g. UUID v5 of `(job, day)`), where running
+    /// twice must enqueue once.
+    ///
+    /// The existing row is not compared with `event`: an id collision with a different
+    /// event silently keeps the first one. If another, still-open transaction has inserted
+    /// the same id, this call waits for it to commit or roll back.
+    fn append_with_id_if_absent<'a, 'b, E>(
+        &'a self,
+        tx: &'b mut Self::Tx<'a>,
+        event_id: EventId,
+        event: &'b E,
+        ctx: &'b EventContext,
+    ) -> impl Future<Output = Result<bool, PublishError>> + Send + 'b
+    where
+        E: DomainEvent + Serialize + Send + Sync,
+        'a: 'b;
+
     /// Append multiple events to the outbox in a single round-trip.
     fn append_batch<'a, 'b, E>(
         &'a self,

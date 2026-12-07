@@ -21,6 +21,10 @@ use uuid::Uuid;
 // ── Shared test helpers ───────────────────────────────────────────────────────
 
 const SCHEMA_SQL: &str = include_str!("../../../tests/fixtures/0001_initial_schema.sql");
+/// Single `CREATE INDEX CONCURRENTLY` statement (`-- no-transaction`): must not run inside a
+/// transaction block, so it is sent as its own simple query, never wrapped in `pool.begin()`.
+const SCHEMA_INDEX_SQL: &str =
+    include_str!("../../../tests/fixtures/0002_events_created_at_index.sql");
 
 /// Spin up a fresh Postgres container and return a connected pool.
 async fn setup_db() -> (PgPool, testcontainers::ContainerAsync<Postgres>) {
@@ -45,6 +49,10 @@ async fn setup_db() -> (PgPool, testcontainers::ContainerAsync<Postgres>) {
         .execute(&pool)
         .await
         .expect("apply schema fixture");
+    sqlx::raw_sql(SCHEMA_INDEX_SQL)
+        .execute(&pool)
+        .await
+        .expect("apply index fixture");
 
     (pool, container)
 }
@@ -283,6 +291,329 @@ async fn append_with_id_duplicate_returns_error() {
     assert!(
         matches!(err, outbox_publisher::error::PublishError::DuplicateEventId),
         "expected DuplicateEventId, got {err:?}",
+    );
+}
+
+// ── append_with_id_if_absent ─────────────────────────────────────────────────
+
+fn registered(email: &str) -> UserRegistered {
+    UserRegistered {
+        user_id: Uuid::new_v4(),
+        email: email.to_owned(),
+    }
+}
+
+async fn outbox_count(pool: &PgPool, event_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events WHERE event_id = $1")
+        .bind(event_id)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// First call inserts (`true`), a duplicate in the same transaction returns `false`,
+/// and the transaction stays usable and commits the original row.
+#[tokio::test]
+async fn append_with_id_if_absent_same_transaction_duplicate() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+    let id = Uuid::new_v4();
+    let ctx = test_ctx();
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    let first = publisher
+        .append_with_id_if_absent(
+            &mut tx,
+            EventId::from(id),
+            &registered("first@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("first");
+    let second = publisher
+        .append_with_id_if_absent(
+            &mut tx,
+            EventId::from(id),
+            &registered("second@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("duplicate must not error");
+    assert!(first);
+    assert!(!second);
+
+    let in_tx: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("transaction must still be usable after a duplicate");
+    assert_eq!(in_tx, 1);
+    tx.commit().await.expect("commit");
+
+    assert_eq!(outbox_count(&pool, id).await, 1);
+    let email: String =
+        sqlx::query_scalar("SELECT payload->>'email' FROM outbox_events WHERE event_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("payload");
+    assert_eq!(email, "first@example.com");
+}
+
+/// A duplicate across two transactions returns `false`; the second transaction can
+/// run further statements (including a fresh insert) and commits.
+#[tokio::test]
+async fn append_with_id_if_absent_cross_transaction_duplicate() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+    let id = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let ctx = test_ctx();
+
+    let mut tx1 = pool.begin().await.expect("begin tx1");
+    assert!(publisher
+        .append_with_id_if_absent(
+            &mut tx1,
+            EventId::from(id),
+            &registered("a@example.com"),
+            &ctx
+        )
+        .await
+        .expect("first"));
+    tx1.commit().await.expect("commit tx1");
+
+    let mut tx2 = pool.begin().await.expect("begin tx2");
+    let inserted = publisher
+        .append_with_id_if_absent(
+            &mut tx2,
+            EventId::from(id),
+            &registered("b@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("duplicate must not error");
+    assert!(!inserted);
+
+    let still_works = publisher
+        .append_with_id_if_absent(
+            &mut tx2,
+            EventId::from(other),
+            &registered("c@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("statement after duplicate");
+    assert!(still_works);
+    tx2.commit().await.expect("commit tx2");
+
+    assert_eq!(outbox_count(&pool, id).await, 1);
+    assert_eq!(outbox_count(&pool, other).await, 1);
+}
+
+/// Missing callbacks is still rejected before touching the database.
+#[tokio::test]
+async fn append_with_id_if_absent_requires_callbacks() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    let err = publisher
+        .append_with_id_if_absent(
+            &mut tx,
+            EventId::from(Uuid::new_v4()),
+            &registered("x@example.com"),
+            &EventContext::default(),
+        )
+        .await
+        .expect_err("expected MissingCallbacks");
+    assert!(
+        matches!(err, outbox_publisher::error::PublishError::MissingCallbacks),
+        "expected MissingCallbacks, got {err:?}",
+    );
+}
+
+/// A row inserted by `append_with_id_if_absent` is discarded by the caller's rollback,
+/// and the same id is insertable again afterwards.
+#[tokio::test]
+async fn append_with_id_if_absent_rollback_leaves_no_row() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+    let id = Uuid::new_v4();
+    let ctx = test_ctx();
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    let inserted = publisher
+        .append_with_id_if_absent(
+            &mut tx,
+            EventId::from(id),
+            &registered("rolled-back@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("append_with_id_if_absent");
+    assert!(inserted);
+    tx.rollback().await.expect("rollback");
+
+    assert_eq!(outbox_count(&pool, id).await, 0);
+
+    let mut tx2 = pool.begin().await.expect("begin tx2");
+    let reinserted = publisher
+        .append_with_id_if_absent(
+            &mut tx2,
+            EventId::from(id),
+            &registered("retry@example.com"),
+            &ctx,
+        )
+        .await
+        .expect("retry after rollback");
+    assert!(reinserted, "rolled-back row must not count as a duplicate");
+    tx2.commit().await.expect("commit");
+
+    assert_eq!(outbox_count(&pool, id).await, 1);
+}
+
+/// `append_with_id_if_absent` populates every column exactly like `append`.
+#[tokio::test]
+async fn append_with_id_if_absent_inserts_all_columns() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+
+    let id = Uuid::new_v4();
+    let actor_id = Uuid::new_v4();
+    let correlation_id = Uuid::new_v4();
+    let causation_id = Uuid::new_v4();
+    let cb = test_callback();
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("source".to_owned(), json!("cron"));
+
+    let ctx = EventContext::default()
+        .for_actor(actor_id)
+        .with_correlation(correlation_id)
+        .with_causation(causation_id)
+        .with_metadata(metadata)
+        .with_callbacks(vec![cb.clone()]);
+    let event = registered("columns@example.com");
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    assert!(publisher
+        .append_with_id_if_absent(&mut tx, EventId::from(id), &event, &ctx)
+        .await
+        .expect("append_with_id_if_absent"));
+    tx.commit().await.expect("commit");
+
+    let row = sqlx::query(
+        "SELECT event_id, kind, aggregate_type, aggregate_id,
+                payload, metadata, callbacks,
+                actor_id, correlation_id, causation_id
+         FROM outbox_events
+         WHERE event_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch row");
+
+    assert_eq!(row.get::<Uuid, _>("event_id"), id);
+    assert_eq!(row.get::<String, _>("kind"), "user.registered@v1");
+    assert_eq!(row.get::<String, _>("aggregate_type"), "user");
+    assert_eq!(row.get::<Uuid, _>("aggregate_id"), event.user_id);
+
+    let payload: serde_json::Value = row.get("payload");
+    assert_eq!(payload["email"], "columns@example.com");
+    let stored_metadata: serde_json::Value = row.get("metadata");
+    assert_eq!(stored_metadata, json!({"source": "cron"}));
+    let callbacks: serde_json::Value = row.get("callbacks");
+    assert_eq!(callbacks, json!([cb]));
+
+    assert_eq!(row.get::<Option<Uuid>, _>("actor_id"), Some(actor_id));
+    assert_eq!(
+        row.get::<Option<Uuid>, _>("correlation_id"),
+        Some(correlation_id)
+    );
+    assert_eq!(
+        row.get::<Option<Uuid>, _>("causation_id"),
+        Some(causation_id)
+    );
+}
+
+/// A failing INSERT (here: the caller's transaction is already aborted) surfaces as
+/// `PublishError::Database`, not as `Ok(false)` or `DuplicateEventId`.
+#[tokio::test]
+async fn append_with_id_if_absent_database_error_propagates() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+    let id = Uuid::new_v4();
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    sqlx::query("SELECT 1 / 0")
+        .execute(&mut *tx)
+        .await
+        .expect_err("division by zero aborts the transaction");
+
+    let err = publisher
+        .append_with_id_if_absent(
+            &mut tx,
+            EventId::from(id),
+            &registered("aborted@example.com"),
+            &test_ctx(),
+        )
+        .await
+        .expect_err("insert into an aborted transaction must fail");
+    tx.rollback().await.expect("rollback");
+
+    let outbox_publisher::error::PublishError::Database(source) = &err else {
+        panic!("expected Database, got {err:?}");
+    };
+    let code = source
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .and_then(|db| db.code())
+        .map(|c| c.into_owned());
+    assert_eq!(
+        code.as_deref(),
+        Some("25P02"),
+        "expected in_failed_sql_transaction as the preserved source, got {err:?}",
+    );
+    assert_eq!(outbox_count(&pool, id).await, 0);
+}
+
+/// A `CallbackSpec`-built callback is stored verbatim as the row's `callbacks` JSON.
+#[tokio::test]
+async fn callback_spec_output_is_stored_in_callbacks_column() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+
+    let ctx = EventContext::default()
+        .with_callback(
+            outbox_publisher::CallbackSpec::http("https://example.com/hook")
+                .name("notify")
+                .signing_key("notify-v1")
+                .max_attempts(6)
+                .backoff_seconds(vec![30, 120]),
+        )
+        .expect("valid spec");
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    let id = publisher
+        .append(&mut tx, &registered("spec@example.com"), &ctx)
+        .await
+        .expect("append");
+    tx.commit().await.expect("commit");
+
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT callbacks FROM outbox_events WHERE event_id = $1")
+            .bind(id.into_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("callbacks");
+    assert_eq!(
+        stored,
+        json!([{
+            "name": "notify",
+            "url": "https://example.com/hook",
+            "signing_key_id": "notify-v1",
+            "max_attempts": 6,
+            "backoff_seconds": [30, 120],
+        }])
     );
 }
 
@@ -578,6 +909,42 @@ async fn append_batch_writes_same_columns_as_individual_appends() {
             "causation_id mismatch"
         );
     }
+}
+
+/// A batch where any row lacks callbacks is rejected before touching the database,
+/// matching the single-row paths, and leaves the caller's transaction usable.
+#[tokio::test]
+async fn append_batch_rejects_row_without_callbacks() {
+    let (pool, _container) = setup_db().await;
+    let publisher = SqlxPublisher::new();
+
+    let events = vec![
+        (registered("ok@example.com"), test_ctx()),
+        (registered("missing@example.com"), EventContext::default()),
+    ];
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    let err = publisher
+        .append_batch(&mut tx, &events)
+        .await
+        .expect_err("expected MissingCallbacks");
+    assert!(
+        matches!(err, outbox_publisher::error::PublishError::MissingCallbacks),
+        "expected MissingCallbacks, got {err:?}",
+    );
+
+    let id = publisher
+        .append(&mut tx, &registered("after@example.com"), &test_ctx())
+        .await
+        .expect("tx still usable after validation error");
+    tx.commit().await.expect("commit");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 1);
+    assert_eq!(outbox_count(&pool, Uuid::from(id)).await, 1);
 }
 
 /// `append_batch` rollback leaves no rows.

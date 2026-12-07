@@ -7,8 +7,7 @@
 //!
 //! ```no_run
 //! use outbox_publisher_sqlx::SqlxPublisher;
-//! use outbox_publisher::{EventContext, Publisher};
-//! use serde_json::json;
+//! use outbox_publisher::{CallbackSpec, EventContext, Publisher};
 //! # use serde::Serialize;
 //! # use outbox_publisher::domain_event::DomainEvent;
 //! # use uuid::Uuid;
@@ -24,8 +23,11 @@
 //! let mut tx = pool.begin().await?;
 //!
 //! let event = MyEvent { id: Uuid::new_v4() };
-//! let ctx = EventContext::default()
-//!     .with_callbacks(vec![json!({"name": "notify", "url": "https://example.com/hook"})]);
+//! let ctx = EventContext::default().with_callback(
+//!     CallbackSpec::http("https://example.com/hook")
+//!         .name("notify")
+//!         .signing_key("notify-v1"),
+//! )?;
 //!
 //! let event_id = publisher.append(&mut tx, &event, &ctx).await?;
 //! tx.commit().await?;
@@ -93,6 +95,46 @@ impl Publisher for SqlxPublisher {
         self.insert(tx, event_id.into(), event, ctx).await
     }
 
+    async fn append_with_id_if_absent<'a, 'b, E>(
+        &'a self,
+        tx: &'b mut Self::Tx<'a>,
+        event_id: EventId,
+        event: &'b E,
+        ctx: &'b EventContext,
+    ) -> Result<bool, PublishError>
+    where
+        E: DomainEvent + Serialize + Send + Sync,
+        'a: 'b,
+    {
+        let (payload, metadata, callbacks) = json_columns(event, ctx)?;
+
+        let result = sqlx::query!(
+            r#"
+            INSERT INTO outbox_events
+                (event_id, kind, aggregate_type, aggregate_id,
+                 payload, metadata, callbacks,
+                 actor_id, correlation_id, causation_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (event_id) DO NOTHING
+            "#,
+            Uuid::from(event_id),
+            E::kind(),
+            E::aggregate_type(),
+            event.aggregate_id(),
+            payload,
+            metadata,
+            callbacks,
+            ctx.actor_id(),
+            ctx.correlation_id(),
+            ctx.causation_id(),
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| PublishError::Database(Box::new(e)))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn append_batch<'a, 'b, E>(
         &'a self,
         tx: &'b mut Self::Tx<'a>,
@@ -114,6 +156,19 @@ fn validate_callbacks(ctx: &EventContext) -> Result<(), PublishError> {
     Ok(())
 }
 
+/// Validates `ctx` and serialises the JSON columns shared by every INSERT path.
+fn json_columns<E: Serialize>(
+    event: &E,
+    ctx: &EventContext,
+) -> Result<(serde_json::Value, serde_json::Value, serde_json::Value), PublishError> {
+    validate_callbacks(ctx)?;
+    Ok((
+        serde_json::to_value(event)?,
+        serde_json::to_value(ctx.metadata())?,
+        serde_json::to_value(ctx.callbacks())?,
+    ))
+}
+
 impl SqlxPublisher {
     /// Core single-row INSERT shared by `append` and `append_with_id`.
     async fn insert<E>(
@@ -126,11 +181,7 @@ impl SqlxPublisher {
     where
         E: DomainEvent + Serialize,
     {
-        validate_callbacks(ctx)?;
-
-        let payload = serde_json::to_value(event)?;
-        let metadata = serde_json::to_value(ctx.metadata())?;
-        let callbacks = serde_json::to_value(ctx.callbacks())?;
+        let (payload, metadata, callbacks) = json_columns(event, ctx)?;
 
         let result = sqlx::query!(
             r#"
@@ -176,10 +227,6 @@ impl SqlxPublisher {
             return Ok(vec![]);
         }
 
-        for (_, ctx) in events {
-            validate_callbacks(ctx)?;
-        }
-
         let len = events.len();
         let mut event_ids: Vec<Uuid> = Vec::with_capacity(len);
         let mut kinds: Vec<&str> = Vec::with_capacity(len);
@@ -194,9 +241,7 @@ impl SqlxPublisher {
 
         for (event, ctx) in events {
             let event_id = Uuid::new_v4();
-            let payload = serde_json::to_value(event)?;
-            let metadata = serde_json::to_value(ctx.metadata())?;
-            let callbacks = serde_json::to_value(ctx.callbacks())?;
+            let (payload, metadata, callbacks) = json_columns(event, ctx)?;
             event_ids.push(event_id);
             kinds.push(E::kind());
             aggregate_types.push(E::aggregate_type());
@@ -252,7 +297,7 @@ mod tests {
     /// `PublishError::Serialization` is produced when `serde_json::to_value` fails.
     ///
     /// This exercises the `From<serde_json::Error>` conversion that backs the `?`
-    /// in `insert` — no database connection required.
+    /// in `json_columns` — no database connection required.
     #[test]
     fn serialization_error_converts_to_publish_error() {
         use serde::ser::Error as _;
